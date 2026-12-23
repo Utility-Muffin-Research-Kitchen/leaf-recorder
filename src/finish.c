@@ -20,12 +20,13 @@
 #define AAC_RATE 128000
 #define AAC_FRAME 1024
 #define MOST_PARTS 999
+#define NO_END (INT64_MAX / 2)
 
 /* The MP4 clock of the picture: 60 Hz is a whole number of these */
 #define TICKS 90000
 
 /* Picture and sound take turns of this long, which keeps the MP4's table small */
-#define TURN (TICKS / 2)
+#define TURN_SECONDS 0.5
 
 struct packets {
 	AVPacket **p;
@@ -40,19 +41,23 @@ struct source {
 	int64_t limit;
 };
 
+/* The recording's sound as AAC. It is made once, from start to end, and each MP4
+ * gets its own stretch of it. */
+struct voice {
+	const struct source *src;
+	AVCodecContext *flac, *aac;
+	AVFrame *heard, *frame;
+	int64_t at;		/* samples heard so far */
+	struct packets made;	/* timed in samples of the source */
+};
+
 /* One MP4 being made of a stretch of the source */
 struct part {
 	const struct source *src;
-	char scratch[4096];
 	AVFormatContext *out;
-	AVCodecContext *flac, *aac;
-	AVFrame *heard, *frame;
-	struct packets ready;	/* sound that waits for its turn */
 	int64_t start;		/* the stretch's first sample in the source */
-	int64_t end;		/* and the one after its last; INT64_MAX: all there is */
-	int64_t at;		/* the next sample to encode, counted from start */
+	int64_t end;		/* and the one after its last; NO_END: all there is */
 	int64_t due;		/* the next picture's regular place; -1: none yet */
-	int64_t turn;		/* when it is the sound's turn again */
 };
 
 static int put(struct packets *l, AVPacket *p)
@@ -89,76 +94,171 @@ static int64_t place(const struct source *s, const AVPacket *p, int per_second)
 			    (AVRational){ 1, per_second });
 }
 
-/* ---- One MP4 ---- */
+/* ---- The sound ---- */
 
-static int part_streams(struct part *t)
+static int voice_open(struct voice *v, const struct source *s)
 {
-	const struct source *s = t->src;
 	const AVCodec *flac = avcodec_find_decoder(AV_CODEC_ID_FLAC);
 	const AVCodec *aac = avcodec_find_encoder(AV_CODEC_ID_AAC);
-	AVStream *in = s->in->streams[s->picture], *st = avformat_new_stream(t->out, NULL);
 	int r;
 
-	if (!st || (r = avcodec_parameters_copy(st->codecpar, in->codecpar)) < 0)
+	*v = (struct voice){ .src = s };
+	v->flac = avcodec_alloc_context3(flac);
+	v->aac = avcodec_alloc_context3(aac);
+	v->heard = av_frame_alloc();
+	v->frame = av_frame_alloc();
+	if (!v->flac || !v->aac || !v->heard || !v->frame)
+		return AVERROR(ENOMEM);
+	r = avcodec_parameters_to_context(v->flac, s->in->streams[s->sound]->codecpar);
+	if (r >= 0)
+		r = avcodec_open2(v->flac, flac, NULL);
+	if (r < 0)
+		return r;
+	v->aac->sample_fmt = AV_SAMPLE_FMT_FLTP;
+	v->aac->sample_rate = SOUND_RATE;
+	v->aac->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+	v->aac->bit_rate = AAC_RATE;
+	v->aac->time_base = (AVRational){ 1, SOUND_RATE };
+	v->aac->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+	av_opt_set(v->aac->priv_data, "aac_coder", "fast", 0);
+	r = avcodec_open2(v->aac, aac, NULL);
+	if (r < 0)
+		return r;
+	v->frame->format = AV_SAMPLE_FMT_FLTP;
+	v->frame->sample_rate = SOUND_RATE;
+	v->frame->nb_samples = AAC_FRAME;
+	av_channel_layout_copy(&v->frame->ch_layout, &v->aac->ch_layout);
+	r = av_frame_get_buffer(v->frame, 0);
+	v->frame->nb_samples = 0;
+	return r;
+}
+
+static void voice_close(struct voice *v)
+{
+	avcodec_free_context(&v->flac);
+	avcodec_free_context(&v->aac);
+	av_frame_free(&v->heard);
+	av_frame_free(&v->frame);
+	drop(&v->made, v->made.n);
+	free(v->made.p);
+}
+
+/* Encodes the frame; end: and gets what the encoder still has */
+static int voice_encode(struct voice *v, bool end)
+{
+	AVFrame *f = v->frame;
+	AVPacket *p;
+	int r = 0;
+
+	if (f->nb_samples) {
+		f->pts = v->at - f->nb_samples;
+		r = avcodec_send_frame(v->aac, f);
+		f->nb_samples = 0;
+	}
+	if (r >= 0 && end)
+		r = avcodec_send_frame(v->aac, NULL);
+	while (r >= 0) {
+		p = av_packet_alloc();
+		if (!p)
+			return AVERROR(ENOMEM);
+		r = avcodec_receive_packet(v->aac, p);
+		if (r < 0) {
+			av_packet_free(&p);
+			return r == AVERROR(EAGAIN) || r == AVERROR_EOF ? 0 : r;
+		}
+		r = put(&v->made, p);
+	}
+	return r;
+}
+
+/* data NULL: silence */
+static int voice_add(struct voice *v, const int16_t *data, int64_t frames)
+{
+	int r = 0;
+
+	while (frames > 0 && r >= 0) {
+		int had = v->frame->nb_samples, n = AAC_FRAME - had;
+
+		if (n > frames)
+			n = (int)frames;
+		v->frame->nb_samples = AAC_FRAME;
+		r = av_frame_make_writable(v->frame);
+		v->frame->nb_samples = had + n;
+		if (r < 0)
+			break;
+		for (int c = 0; c < 2; c++) {
+			float *to = (float *)(void *)v->frame->data[c] + had;
+
+			for (int i = 0; i < n; i++)
+				to[i] = data ? data[2 * i + c] / 32768.0f : 0;
+		}
+		data = data ? data + 2 * n : NULL;
+		frames -= n;
+		v->at += n;
+		if (had + n == AAC_FRAME)
+			r = voice_encode(v, false);
+	}
+	return r;
+}
+
+static int voice_hear(struct voice *v, const AVPacket *in)
+{
+	int64_t at = place(v->src, in, SOUND_RATE), skip;
+	AVFrame *f = v->heard;
+	int r;
+
+	/* A piece that got damaged is left out, and silent */
+	if (avcodec_send_packet(v->flac, in) < 0)
+		return 0;
+	while ((r = avcodec_receive_frame(v->flac, f)) >= 0) {
+		if (f->format != AV_SAMPLE_FMT_S16 || f->ch_layout.nb_channels != 2)
+			return AVERROR_INVALIDDATA;
+		/* The pieces follow on from each other. Their times are in whole
+		 * milliseconds, so those only count when something is missing. */
+		if (llabs(at - v->at) < SOUND_RATE / 50)
+			at = v->at;
+		r = voice_add(v, NULL, at - v->at);
+		skip = v->at - at;
+		if (r >= 0)
+			r = voice_add(v, (const int16_t *)(void *)f->data[0] + 2 * skip,
+				      f->nb_samples - skip);
+		if (r < 0)
+			return r;
+		at = v->at;
+	}
+	return r == AVERROR(EAGAIN) || r == AVERROR_EOF ? 0 : r;
+}
+
+/* ---- One MP4 ---- */
+
+/* table: room to keep for the MP4's table, in front of everything else, so that a
+ * clip starts to play while it is still being loaded. 0: not known. Then it is
+ * put there at the end, by moving all the rest. */
+static int part_begin(struct part *t, const struct source *s, const struct voice *v,
+		      const char *scratch, int64_t start, int64_t end, int64_t table)
+{
+	AVStream *in = s->in->streams[s->picture], *st;
+	AVDictionary *opt = NULL;
+	const AVDictionaryEntry *e;
+	int r;
+
+	*t = (struct part){ .src = s, .start = start, .end = end, .due = -1 };
+	r = avformat_alloc_output_context2(&t->out, NULL, "mp4", scratch);
+	if (r >= 0)
+		r = avio_open(&t->out->pb, scratch, AVIO_FLAG_WRITE);
+	if (r < 0)
+		return r;
+	st = avformat_new_stream(t->out, NULL);
+	if (!st || avcodec_parameters_copy(st->codecpar, in->codecpar) < 0)
 		return AVERROR(ENOMEM);
 	st->codecpar->codec_tag = 0;
 	st->time_base = (AVRational){ 1, TICKS };
 	st->avg_frame_rate = in->avg_frame_rate;
 	st->sample_aspect_ratio = (AVRational){ 1, 1 };
-
 	st = avformat_new_stream(t->out, NULL);
-	t->flac = avcodec_alloc_context3(flac);
-	t->aac = avcodec_alloc_context3(aac);
-	t->heard = av_frame_alloc();
-	t->frame = av_frame_alloc();
-	if (!st || !t->flac || !t->aac || !t->heard || !t->frame)
+	if (!st || avcodec_parameters_from_context(st->codecpar, v->aac) < 0)
 		return AVERROR(ENOMEM);
-	r = avcodec_parameters_to_context(t->flac, s->in->streams[s->sound]->codecpar);
-	if (r >= 0)
-		r = avcodec_open2(t->flac, flac, NULL);
-	if (r < 0)
-		return r;
-	t->aac->sample_fmt = AV_SAMPLE_FMT_FLTP;
-	t->aac->sample_rate = SOUND_RATE;
-	t->aac->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
-	t->aac->bit_rate = AAC_RATE;
-	t->aac->time_base = (AVRational){ 1, SOUND_RATE };
-	t->aac->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-	av_opt_set(t->aac->priv_data, "aac_coder", "fast", 0);
-	r = avcodec_open2(t->aac, aac, NULL);
-	if (r >= 0)
-		r = avcodec_parameters_from_context(st->codecpar, t->aac);
-	st->time_base = t->aac->time_base;
-	if (r < 0)
-		return r;
-	t->frame->format = AV_SAMPLE_FMT_FLTP;
-	t->frame->sample_rate = SOUND_RATE;
-	t->frame->nb_samples = AAC_FRAME;
-	av_channel_layout_copy(&t->frame->ch_layout, &t->aac->ch_layout);
-	r = av_frame_get_buffer(t->frame, 0);
-	t->frame->nb_samples = 0;
-	return r;
-}
-
-/* table: room to keep for the MP4's table, in front of everything else, so that a
- * clip starts to play while it is still being loaded. 0: not known. Then it is
- * put there at the end, by moving all the rest. */
-static int part_begin(struct part *t, const struct source *s, const char *scratch,
-		      int64_t start, int64_t end, int64_t table)
-{
-	AVDictionary *opt = NULL;
-	const AVDictionaryEntry *e;
-	int r;
-
-	*t = (struct part){ .src = s, .start = start, .end = end, .due = -1, .turn = TURN };
-	snprintf(t->scratch, sizeof(t->scratch), "%s", scratch);
-	r = avformat_alloc_output_context2(&t->out, NULL, "mp4", scratch);
-	if (r >= 0)
-		r = avio_open(&t->out->pb, scratch, AVIO_FLAG_WRITE);
-	if (r >= 0)
-		r = part_streams(t);
-	if (r < 0)
-		return r;
+	st->time_base = v->aac->time_base;
 	e = av_dict_get(s->in->metadata, "creation_time", NULL, 0);
 	if (e)
 		av_dict_set(&t->out->metadata, "creation_time", e->value, 0);
@@ -171,23 +271,27 @@ static int part_begin(struct part *t, const struct source *s, const char *scratc
 	return r < 0 ? r : 0;
 }
 
-static int sound_turn(struct part *t)
+static int part_write(struct part *t, const AVPacket *in, int stream, int64_t at,
+		      int64_t length, int per_second)
 {
-	int r = 0;
+	AVPacket *p = av_packet_clone(in);
+	int r;
 
-	for (int i = 0; i < t->ready.n && r >= 0; i++)
-		r = av_write_frame(t->out, t->ready.p[i]);
-	drop(&t->ready, t->ready.n);
+	if (!p)
+		return AVERROR(ENOMEM);
+	p->stream_index = stream;
+	p->pts = p->dts = at;
+	p->duration = length;
+	av_packet_rescale_ts(p, (AVRational){ 1, per_second }, t->out->streams[stream]->time_base);
+	r = av_write_frame(t->out, p);
+	av_packet_free(&p);
 	return r;
 }
 
 static int part_picture(struct part *t, const AVPacket *in)
 {
-	const struct source *s = t->src;
-	int64_t period = llrint(s->period * TICKS);
-	int64_t at = place(s, in, TICKS) - av_rescale(t->start, TICKS, SOUND_RATE);
-	AVPacket *p;
-	int r = 0;
+	int64_t period = llrint(t->src->period * TICKS);
+	int64_t at = place(t->src, in, TICKS) - av_rescale(t->start, TICKS, SOUND_RATE);
 
 	/* Matroska counts in milliseconds. Undo that: a picture that is about where
 	 * the one before it makes you expect it, is there. */
@@ -198,123 +302,34 @@ static int part_picture(struct part *t, const AVPacket *in)
 	else if (t->due >= 0 && at <= t->due - period)
 		at = t->due - period + 1;
 	t->due = at + period;
-	if (at >= t->turn) {
-		r = sound_turn(t);
-		t->turn = at + TURN;
-	}
-	p = av_packet_clone(in);
-	if (!p)
-		return AVERROR(ENOMEM);
-	p->stream_index = 0;
-	p->pts = p->dts = at;
-	p->duration = period;
-	av_packet_rescale_ts(p, (AVRational){ 1, TICKS }, t->out->streams[0]->time_base);
-	if (r >= 0)
-		r = av_write_frame(t->out, p);
-	av_packet_free(&p);
-	return r;
+	return part_write(t, in, 0, at, period, TICKS);
 }
 
-/* Sends the sound frame; end: and what the encoder still has */
-static int sound_encode(struct part *t, bool end)
+/* Does a piece of AAC belong to a stretch? Each lies over half of the one before
+ * it and half of the one after, so a stretch in the middle of the sound begins
+ * with one more piece. A player decodes it but doesn't play it: the MP4 says how
+ * much to leave out, to the sample. */
+static bool in_stretch(const AVPacket *p, int64_t start, int64_t end)
 {
-	AVFrame *f = t->frame;
-	AVPacket *p;
-	int r = 0;
-
-	if (f->nb_samples) {
-		f->pts = t->at - f->nb_samples;
-		r = avcodec_send_frame(t->aac, f);
-		f->nb_samples = 0;
-	}
-	if (r >= 0 && end)
-		r = avcodec_send_frame(t->aac, NULL);
-	while (r >= 0) {
-		p = av_packet_alloc();
-		if (!p)
-			return AVERROR(ENOMEM);
-		r = avcodec_receive_packet(t->aac, p);
-		if (r < 0) {
-			av_packet_free(&p);
-			return r == AVERROR(EAGAIN) || r == AVERROR_EOF ? 0 : r;
-		}
-		p->stream_index = 1;
-		av_packet_rescale_ts(p, t->aac->time_base, t->out->streams[1]->time_base);
-		r = put(&t->ready, p);
-	}
-	return r;
-}
-
-/* data NULL: silence */
-static int sound_add(struct part *t, const int16_t *data, int64_t frames)
-{
-	int r = 0;
-
-	while (frames > 0 && r >= 0) {
-		int had = t->frame->nb_samples, n = AAC_FRAME - had;
-
-		if (n > frames)
-			n = (int)frames;
-		t->frame->nb_samples = AAC_FRAME;
-		r = av_frame_make_writable(t->frame);
-		t->frame->nb_samples = had + n;
-		if (r < 0)
-			break;
-		for (int c = 0; c < 2; c++) {
-			float *to = (float *)(void *)t->frame->data[c] + had;
-
-			for (int i = 0; i < n; i++)
-				to[i] = data ? data[2 * i + c] / 32768.0f : 0;
-		}
-		data = data ? data + 2 * n : NULL;
-		frames -= n;
-		t->at += n;
-		if (had + n == AAC_FRAME)
-			r = sound_encode(t, false);
-	}
-	return r;
+	return p->pts + 2 * AAC_FRAME > start && p->pts < end;
 }
 
 static int part_sound(struct part *t, const AVPacket *in)
 {
-	int64_t at = place(t->src, in, SOUND_RATE), skip, n;
-	AVFrame *f = t->heard;
-	int r = avcodec_send_packet(t->flac, in);
+	int64_t length = t->end - in->pts;
 
-	/* A piece that got damaged is left out, and silent */
-	if (r < 0)
+	if (!in_stretch(in, t->start, t->end))
 		return 0;
-	while ((r = avcodec_receive_frame(t->flac, f)) >= 0) {
-		if (f->format != AV_SAMPLE_FMT_S16 || f->ch_layout.nb_channels != 2)
-			return AVERROR_INVALIDDATA;
-		/* The pieces follow on from each other. Their times are in whole
-		 * milliseconds, so they only count when something is missing. */
-		if (llabs(at - t->start - t->at) < SOUND_RATE / 50 && t->at)
-			at = t->start + t->at;
-		if (at > t->start + t->at)
-			r = sound_add(t, NULL, (at < t->end ? at : t->end) - t->start - t->at);
-		skip = t->start + t->at - at;
-		n = f->nb_samples - skip;
-		if (n > t->end - at - skip)
-			n = t->end - at - skip;
-		if (r >= 0 && n > 0)
-			r = sound_add(t, (const int16_t *)(void *)f->data[0] + 2 * skip, n);
-		at += f->nb_samples;
-		if (r < 0)
-			return r;
-	}
-	return r == AVERROR(EAGAIN) || r == AVERROR_EOF ? 0 : r;
+	if (length > in->duration)
+		length = in->duration;
+	return part_write(t, in, 1, in->pts - t->start, length, SOUND_RATE);
 }
 
 /* Finishes the file, or gives it up when something went wrong before (r < 0) */
-static int part_end(struct part *t, int r)
+static int part_end(struct part *t, const char *scratch, int r)
 {
 	int fd;
 
-	if (r >= 0)
-		r = sound_encode(t, true);
-	if (r >= 0)
-		r = sound_turn(t);
 	if (r >= 0)
 		r = av_write_trailer(t->out);
 	if (t->out && t->out->pb) {
@@ -324,26 +339,22 @@ static int part_end(struct part *t, int r)
 			r = closed;
 	}
 	avformat_free_context(t->out);
-	avcodec_free_context(&t->flac);
-	avcodec_free_context(&t->aac);
-	av_frame_free(&t->heard);
-	av_frame_free(&t->frame);
-	drop(&t->ready, t->ready.n);
-	free(t->ready.p);
 	if (r >= 0) {
-		fd = open(t->scratch, O_RDONLY | O_CLOEXEC);
+		fd = open(scratch, O_RDONLY | O_CLOEXEC);
 		if (fd < 0 || sync_file(fd))
 			r = AVERROR(errno);
 		if (fd >= 0)
 			close(fd);
 	}
-	return r;
+	return r < 0 ? r : 0;
 }
 
-/* The most an MP4's table takes, with a picture's place in time of its own each */
+/* The most an MP4's table takes: every picture with a length of its own, and a
+ * turn of each stream every TURN_SECONDS */
 static int64_t table_room(double pictures, double seconds)
 {
-	return 4096 + (int64_t)(pictures * 13 + seconds * (SOUND_RATE / AAC_FRAME * 5 + 4 * 24));
+	return 4096 + (int64_t)(pictures * 13 + seconds * (SOUND_RATE / AAC_FRAME * 5 +
+							   2 / TURN_SECONDS * 24));
 }
 
 /* ---- All of it in one file ---- */
@@ -351,23 +362,40 @@ static int64_t table_room(double pictures, double seconds)
 static int make_whole(const struct source *s, const char *scratch)
 {
 	double seconds = s->in->duration > 0 ? (double)s->in->duration / AV_TIME_BASE : 0;
+	int64_t turn = 0;
 	AVPacket *p = av_packet_alloc();
 	bool begun = false;
-	struct part t;
-	int r = part_begin(&t, s, scratch, 0, INT64_MAX,
-			   seconds > 0 ? table_room(seconds / s->period + 60, seconds + 1) : 0);
+	struct part t = { 0 };
+	struct voice v;
+	int r = voice_open(&v, s);
 
-	while (r >= 0 && p && av_read_frame(s->in, p) >= 0) {
-		if (p->stream_index == s->picture) {
+	if (r >= 0)
+		r = part_begin(&t, s, &v, scratch, 0, NO_END,
+			       seconds > 0 ? table_room(seconds / s->period + 60, seconds + 1) : 0);
+	while (r >= 0 && p) {
+		bool end = av_read_frame(s->in, p) < 0;
+
+		if (end) {
+			r = voice_encode(&v, true);
+		} else if (p->stream_index == s->picture) {
 			begun = true;
 			r = part_picture(&t, p);
 		} else if (p->stream_index == s->sound) {
-			r = part_sound(&t, p);
+			r = voice_hear(&v, p);
+		}
+		if (end || v.at >= turn) {
+			for (int i = 0; i < v.made.n && r >= 0; i++)
+				r = part_sound(&t, v.made.p[i]);
+			drop(&v.made, v.made.n);
+			turn = v.at + (int64_t)(TURN_SECONDS * SOUND_RATE);
 		}
 		av_packet_unref(p);
+		if (end)
+			break;
 	}
 	av_packet_free(&p);
-	r = part_end(&t, r);
+	voice_close(&v);
+	r = part_end(&t, scratch, r);
 	return r >= 0 && !begun ? AVERROR_INVALIDDATA : r;
 }
 
@@ -380,7 +408,8 @@ struct group {
 
 /* What is read but not yet in a part */
 struct ahead {
-	struct packets pictures, sounds;
+	struct packets pictures;
+	struct voice voice;
 	struct group *g;
 	int n, room;
 	bool eof;
@@ -401,41 +430,51 @@ static int group_add(struct ahead *a, int64_t at)
 	return 0;
 }
 
-/* Reads on until one more group has begun, so that the last but one is whole */
+/* Is there one more group than had, and all of the sound up to where it begins?
+ * A piece of the recording's sound can be a little behind its picture. */
+static bool group_begun(const struct source *s, const struct ahead *a, int had)
+{
+	const struct packets *made = &a->voice.made;
+	int64_t at;
+
+	if (a->n <= had)
+		return false;
+	at = a->g[a->n - 1].at;
+	return (made->n && made->p[made->n - 1]->pts >= at) ||
+	       place(s, a->pictures.p[a->pictures.n - 1], SOUND_RATE) > at + SOUND_RATE;
+}
+
+/* Reads on until one more group has begun, so that the ones before it are whole */
 static int read_group(const struct source *s, struct ahead *a)
 {
-	int r, had = a->n;
+	int r = 0, had = a->n;
 
-	while (a->n == had && !a->eof) {
+	while (r >= 0 && !a->eof && !group_begun(s, a, had)) {
 		AVPacket *p = av_packet_alloc();
+		bool key;
 
 		if (!p)
 			return AVERROR(ENOMEM);
 		if (av_read_frame(s->in, p) < 0) {
 			av_packet_free(&p);
 			a->eof = true;
-			break;
+			return voice_encode(&a->voice, true);
 		}
-		if (p->stream_index == s->sound) {
-			r = put(&a->sounds, p);
-		} else if (p->stream_index != s->picture ||
-			   (!a->n && !(p->flags & AV_PKT_FLAG_KEY))) {
-			av_packet_free(&p);
-			continue;
-		} else {
-			r = p->flags & AV_PKT_FLAG_KEY ?
-				    group_add(a, a->n ? place(s, p, SOUND_RATE) : 0) : 0;
-			if (r < 0) {
-				av_packet_free(&p);
-				return r;
+		key = p->flags & AV_PKT_FLAG_KEY;
+		if (p->stream_index == s->picture && (a->n || key)) {
+			if (key)
+				r = group_add(a, a->n || a->pictures.n ? place(s, p, SOUND_RATE) : 0);
+			if (r >= 0) {
+				a->g[a->n - 1].bytes += p->size;
+				r = put(&a->pictures, p);
+				continue;
 			}
-			a->g[a->n - 1].bytes += p->size;
-			r = put(&a->pictures, p);
+		} else if (p->stream_index == s->sound) {
+			r = voice_hear(&a->voice, p);
 		}
-		if (r < 0)
-			return r;
+		av_packet_free(&p);
 	}
-	return 0;
+	return r;
 }
 
 static int64_t groups_end(const struct source *s, const struct ahead *a, int count)
@@ -451,51 +490,58 @@ static int group_pictures(const struct ahead *a, int count)
 	return count < a->n ? a->g[count].first : a->pictures.n;
 }
 
-/* What the first count groups will take as an MP4, or a little more */
+static int64_t groups_table(const struct source *s, const struct ahead *a, int count)
+{
+	return table_room(group_pictures(a, count),
+			  (double)(groups_end(s, a, count) - a->g[0].at) / SOUND_RATE + 1);
+}
+
+/* How large the first count groups are as an MP4 */
 static int64_t part_size(const struct source *s, const struct ahead *a, int count)
 {
-	double seconds = (double)(groups_end(s, a, count) - a->g[0].at) / SOUND_RATE;
-	int64_t bytes = table_room(group_pictures(a, count), seconds + 1);
+	int64_t bytes = groups_table(s, a, count) + 256, end = groups_end(s, a, count);
+	const struct packets *made = &a->voice.made;
 
 	for (int i = 0; i < count; i++)
 		bytes += a->g[i].bytes;
-	return bytes + (int64_t)((seconds + 0.5) * AAC_RATE / 8 * 1.03);
+	for (int i = 0; i < made->n; i++)
+		if (in_stretch(made->p[i], a->g[0].at, end))
+			bytes += made->p[i]->size;
+	return bytes;
 }
 
 static int make_part(const struct source *s, const struct ahead *a, int count, const char *scratch)
 {
-	int pictures = group_pictures(a, count), i = 0, k = 0;
-	int64_t end = groups_end(s, a, count);
-	double seconds = (double)(end - a->g[0].at) / SOUND_RATE;
+	const struct packets *made = &a->voice.made;
+	int64_t end = groups_end(s, a, count), turn = a->g[0].at;
 	struct part t;
-	int r = part_begin(&t, s, scratch, a->g[0].at, count < a->n ? end : INT64_MAX,
-			   table_room(pictures, seconds + 1));
+	int k = 0, r = part_begin(&t, s, &a->voice, scratch, a->g[0].at, end, groups_table(s, a, count));
 
-	/* In the order of their times, as they are in the source */
-	while (r >= 0 && (i < pictures || k < a->sounds.n)) {
-		int64_t sound = k < a->sounds.n ? place(s, a->sounds.p[k], SOUND_RATE) : INT64_MAX;
+	for (int i = 0; i < group_pictures(a, count) && r >= 0; i++) {
+		int64_t at = place(s, a->pictures.p[i], SOUND_RATE);
 
-		if (i < pictures && place(s, a->pictures.p[i], SOUND_RATE) <= sound)
-			r = part_picture(&t, a->pictures.p[i++]);
-		else if (sound < t.end)
-			r = part_sound(&t, a->sounds.p[k++]);
-		else
-			break;
+		if (at >= turn) {
+			turn += (int64_t)(TURN_SECONDS * SOUND_RATE);
+			for (; k < made->n && made->p[k]->pts < turn && r >= 0; k++)
+				r = part_sound(&t, made->p[k]);
+		}
+		if (r >= 0)
+			r = part_picture(&t, a->pictures.p[i]);
 	}
-	while (r >= 0 && i < pictures)
-		r = part_picture(&t, a->pictures.p[i++]);
-	return part_end(&t, r);
+	for (; k < made->n && r >= 0; k++)
+		r = part_sound(&t, made->p[k]);
+	return part_end(&t, scratch, r);
 }
 
 static void groups_done(const struct source *s, struct ahead *a, int count)
 {
 	int64_t end = groups_end(s, a, count);
+	struct packets *made = &a->voice.made;
 	int pictures = group_pictures(a, count), k = 0;
 
-	/* The piece of sound that goes over the edge is needed on both sides */
-	while (k + 1 < a->sounds.n && place(s, a->sounds.p[k + 1], SOUND_RATE) <= end)
+	while (k < made->n && !in_stretch(made->p[k], end, NO_END))
 		k++;
-	drop(&a->sounds, k);
+	drop(made, k);
 	drop(&a->pictures, pictures);
 	a->n -= count;
 	memmove(a->g, a->g + count, sizeof(*a->g) * (size_t)a->n);
@@ -505,7 +551,7 @@ static void groups_done(const struct source *s, struct ahead *a, int count)
 
 static int scratch_name(char *out, size_t size, const char *path, int part)
 {
-	char tail[16] = "";
+	char tail[24] = "";
 
 	if (part)
 		snprintf(tail, sizeof(tail), "-part%d", part);
@@ -517,37 +563,30 @@ static int make_parts(const struct source *s)
 {
 	struct ahead a = { 0 };
 	char scratch[4096];
-	struct stat st;
-	int parts = 0, r = read_group(s, &a);
+	int parts = 0, r = voice_open(&a.voice, s);
 
-	while (r >= 0 && a.n) {
-		int count = 1;
+	while (r >= 0 && parts < MOST_PARTS) {
+		int count = 0;
 
-		/* All that fits: the last group read isn't whole until the end */
-		while (r >= 0 && !a.eof && a.n < 2)
-			r = read_group(s, &a);
-		while (r >= 0) {
+		/* As many groups as fit, and at least one */
+		do {
 			while (r >= 0 && !a.eof && a.n < count + 2)
 				r = read_group(s, &a);
-			if (r < 0 || count >= a.n || part_size(s, &a, count + 1) > s->limit)
+			if (r < 0 || count >= a.n || (count && part_size(s, &a, count + 1) > s->limit))
 				break;
 			count++;
-		}
-		if (r < 0 || parts == MOST_PARTS)
+		} while (true);
+		if (r < 0 || !count)
 			break;
 		r = scratch_name(scratch, sizeof(scratch), s->path, ++parts);
-		for (; r >= 0; count--) {
+		if (r >= 0)
 			r = make_part(s, &a, count, scratch);
-			if (r < 0 || count == 1 || stat(scratch, &st) || st.st_size <= s->limit)
-				break;
-		}
 		if (r >= 0)
 			groups_done(s, &a, count);
 	}
+	voice_close(&a.voice);
 	drop(&a.pictures, a.pictures.n);
-	drop(&a.sounds, a.sounds.n);
 	free(a.pictures.p);
-	free(a.sounds.p);
 	free(a.g);
 	return r < 0 ? r : parts ? parts : AVERROR_INVALIDDATA;
 }
@@ -566,7 +605,7 @@ static bool newer(const char *path, const struct stat *than, int64_t limit)
  * it is there, all of them are. */
 static int made_before(const char *path, const struct stat *source, int64_t limit)
 {
-	char name[4096], tail[16];
+	char name[4096], tail[24];
 	int n = 0;
 
 	if (name_with(name, sizeof(name), path, "", ".mp4") && newer(name, source, limit)) {
@@ -619,7 +658,7 @@ static void remove_scratch(const char *path)
 
 static int name_them(const char *path, int parts, bool split)
 {
-	char scratch[4096], name[4096], tail[16] = "";
+	char scratch[4096], name[4096], tail[24] = "";
 
 	/* From the last to the first: when the first is there, all of them are */
 	for (int i = parts; i > 0; i--) {
@@ -636,7 +675,7 @@ static int name_them(const char *path, int parts, bool split)
 enum finish_result finish(const char *path, int64_t limit, bool delete_source)
 {
 	struct source s = { .path = path, .limit = limit };
-	char scratch[4096], name[4096], tail[16], why[128];
+	char scratch[4096], name[4096], tail[24], why[128];
 	struct stat st;
 	int r, fd = open(path, O_RDONLY | O_CLOEXEC);
 

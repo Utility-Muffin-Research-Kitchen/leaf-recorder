@@ -121,7 +121,7 @@ static int64_t file_seek(void *opaque, int64_t offset, int whence)
 /* Never writes over anything: a name that is taken gets skipped, but the first */
 static bool file_open(struct writer *w)
 {
-	char tail[16];
+	char tail[24];
 
 	do {
 		w->file++;

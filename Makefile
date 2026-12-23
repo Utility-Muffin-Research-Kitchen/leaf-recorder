@@ -12,11 +12,12 @@ PURE := options util files clock timeline h264 display writer finish
 AV := avformat avcodec swresample avutil
 WARN := -std=c11 -Wall -Wextra -Wshadow -Wstrict-prototypes -Werror -D_GNU_SOURCE
 
-.PHONY: all test package clean $(BOARDS)
+.PHONY: all test run-units run-recording package clean $(BOARDS)
+.SECONDARY:
 all: $(BOARDS)
 
 ifndef IN_IMAGE
-RUN := docker run --rm -v "$(CURDIR)":/w -w /w -e IN_IMAGE=1 $(TOOLCHAIN_IMAGE) make --no-print-directory
+RUN := docker run --rm --tmpfs /small:size=3m -v "$(CURDIR)":/w -w /w -e IN_IMAGE=1 $(TOOLCHAIN_IMAGE) make --no-print-directory -Otarget -j8
 
 $(BOARDS) test package:
 	$(RUN) $@
@@ -61,9 +62,11 @@ build/test/%.o: src/%.c $(wildcard src/*.h) Makefile build/ffmpeg-test/stamp
 build/test/%: tests/%.c tests/test.h $(PURE:%=build/test/%.o)
 	$(TEST_CC) $(TEST_CFLAGS) $< $(PURE:%=build/test/%.o) $(TEST_LDFLAGS) -o $@
 
-test: build/test/units build/test/recording
-	build/test/units
-	build/test/recording tests/data
+test: run-units run-recording
+run-units: build/test/units
+	$<
+run-recording: build/test/recording
+	$< tests/data
 
 package: $(BOARDS)
 	scripts/package.sh $(BOARDS)
