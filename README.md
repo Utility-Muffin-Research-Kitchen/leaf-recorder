@@ -5,10 +5,9 @@ Miniloong Pocket 1 (`mlp1`) and the Anbernic RG DS Plus (`rgdsplus`). You get
 the whole picture the way you see it, upright and at 60 pictures a second, with
 the sound the game makes.
 
-The handheld's own video encoder does the heavy work, so a game runs as fast
-with a recording as without one. There is no software encoder to fall back on:
-on a system without the hardware encoder's driver, the program says so and
-stops.
+The handheld's own video encoder does the heavy work, so a game keeps its speed
+while you record it. There is no software encoder to fall back on: on a system
+without the hardware encoder's driver, the program says so and stops.
 
 ## Record a game
 
@@ -30,6 +29,8 @@ It records until you stop it, and it finishes the file by itself.
 | `SIGUSR2` | Goes on after a pause. |
 
 Muting the handheld or turning its volume down doesn't change the recording.
+When the handheld goes to sleep, the recording leaves that time out, like a
+pause.
 With a TV connected and in use, the recording follows the picture to the TV and
 back.
 
