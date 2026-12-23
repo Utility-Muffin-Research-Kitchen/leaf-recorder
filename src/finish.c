@@ -600,6 +600,9 @@ static int make_parts(const struct source *s)
 		if (r >= 0)
 			groups_done(s, &a, count);
 	}
+	/* No recording is long enough for that, but the source may go after this */
+	if (r >= 0 && a.n)
+		r = AVERROR(EFBIG);
 	voice_close(&a.voice);
 	drop(&a.pictures, a.pictures.n);
 	free(a.pictures.p);
