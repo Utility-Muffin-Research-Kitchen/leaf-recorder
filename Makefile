@@ -20,7 +20,7 @@ ifndef IN_IMAGE
 RUN := docker run --rm --tmpfs /small:size=3m -v "$(CURDIR)":/w -w /w -e IN_IMAGE=1 $(TOOLCHAIN_IMAGE) make --no-print-directory -Otarget -j8
 
 $(BOARDS) test package:
-	$(RUN) $@
+	@$(RUN) $@
 else
 
 build/ffmpeg-%/stamp: versions.env scripts/build-ffmpeg.sh
@@ -38,15 +38,18 @@ CROSS_LDFLAGS = -Lbuild/ffmpeg-xylem/lib $(AV:%=-l%) $(shell pkg-config --libs $
 
 build/xylem/%.o: src/%.c $(wildcard src/*.h) versions.env Makefile build/ffmpeg-xylem/stamp
 	@mkdir -p $(@D)
-	$(CROSS_COMPILE)gcc $(CROSS_CFLAGS) -c $< -o $@
+	@echo "  $@"
+	@$(CROSS_COMPILE)gcc $(CROSS_CFLAGS) -c $< -o $@
 
 build/xylem/leaf-recorder: $(SRC:%=build/xylem/%.o)
-	$(CROSS_COMPILE)gcc $^ $(CROSS_LDFLAGS) -o $@
+	@echo "  $@"
+	@$(CROSS_COMPILE)gcc $^ $(CROSS_LDFLAGS) -o $@
 
 $(BOARDS): %: build/%/leaf-recorder
 build/%/leaf-recorder: build/xylem/leaf-recorder
 	@mkdir -p $(@D)
-	$(CROSS_COMPILE)strip -o $@ $<
+	@echo "  $@"
+	@$(CROSS_COMPILE)strip -o $@ $<
 
 # ---- Tests, for the machine they run on ----
 
@@ -57,10 +60,12 @@ TEST_LDFLAGS := -Lbuild/ffmpeg-test/lib $(AV:%=-l%) -lpthread -lm
 
 build/test/%.o: src/%.c $(wildcard src/*.h) Makefile build/ffmpeg-test/stamp
 	@mkdir -p $(@D)
-	$(TEST_CC) $(TEST_CFLAGS) -c $< -o $@
+	@echo "  $@"
+	@$(TEST_CC) $(TEST_CFLAGS) -c $< -o $@
 
 build/test/%: tests/%.c tests/test.h $(PURE:%=build/test/%.o)
-	$(TEST_CC) $(TEST_CFLAGS) $< $(PURE:%=build/test/%.o) $(TEST_LDFLAGS) -o $@
+	@echo "  $@"
+	@$(TEST_CC) $(TEST_CFLAGS) $< $(PURE:%=build/test/%.o) $(TEST_LDFLAGS) -o $@
 
 test: run-units run-recording
 run-units: build/test/units

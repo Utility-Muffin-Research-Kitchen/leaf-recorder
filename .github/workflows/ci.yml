@@ -1,0 +1,57 @@
+name: ci
+
+# The tests, both boards and the zips, in the pinned toolchain image. A tag
+# v<version> makes the zips of a release, which stays a draft until somebody
+# publishes it.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The tag is the version in versions.env
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          . ./versions.env
+          test "$GITHUB_REF_NAME" = "v$VERSION"
+
+      - name: Test
+        run: make test
+
+      - name: Build and package both boards
+        run: make package
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: leaf-recorder
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: leaf-recorder
+          path: dist
+
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "leaf-recorder ${GITHUB_REF_NAME#v}" dist/*

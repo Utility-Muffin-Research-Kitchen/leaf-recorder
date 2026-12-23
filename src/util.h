@@ -2,6 +2,7 @@
 #ifndef LR_UTIL_H
 #define LR_UTIL_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define NS_PER_SEC 1000000000LL
@@ -17,5 +18,8 @@ void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* One line on stdout, flushed: what a frontend reads (README, "What it prints") */
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* From here on only say() writes to stdout; what libraries print there goes to stderr */
+bool say_alone(void);
 
 #endif

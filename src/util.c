@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "util.h"
 
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <time.h>
+#include <unistd.h>
 
 int64_t now_ns(void)
 {
@@ -11,6 +13,16 @@ int64_t now_ns(void)
 
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return t.tv_sec * NS_PER_SEC + t.tv_nsec;
+}
+
+static FILE *lines;	/* where say() writes, once it is set apart */
+
+bool say_alone(void)
+{
+	int fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+
+	lines = fd < 0 ? NULL : fdopen(fd, "w");
+	return lines && dup2(STDERR_FILENO, STDOUT_FILENO) >= 0;
 }
 
 static void line(FILE *f, const char *prefix, const char *fmt, va_list ap)
@@ -36,6 +48,6 @@ void say(const char *fmt, ...)
 	va_list ap;
 
 	va_start(ap, fmt);
-	line(stdout, "", fmt, ap);
+	line(lines ? lines : stdout, "", fmt, ap);
 	va_end(ap);
 }

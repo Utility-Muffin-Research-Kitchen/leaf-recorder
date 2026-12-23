@@ -182,6 +182,9 @@ static int setup(struct recorder *r)
 	for (int i = 0; i < PICTURES; i++)
 		if (!screen_target(r->screen, i, encoder_picture(r->encoder, i)))
 			return EXIT_FAILED;
+	/* The first one takes the GPU longer, so that isn't one of the recording's */
+	if (screen_wait(r->screen) >= 0)
+		screen_draw(r->screen, 0);
 	clock_init(&r->clock);
 	r->timeline = timeline_new(&r->clock);
 	if (!r->timeline)
@@ -271,6 +274,9 @@ int main(int argc, char **argv)
 	/* Whoever started it may be gone; the recording goes on */
 	signal(SIGPIPE, SIG_IGN);
 	av_log_set_level(AV_LOG_ERROR);
+	/* The GPU's driver prints its version on standard output */
+	if (o.what == DO_RECORD && !say_alone())
+		return EXIT_FAILED;
 	switch (o.what) {
 	case DO_HELP:
 		fputs(help, stdout);
