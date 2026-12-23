@@ -38,6 +38,7 @@ struct encoder {
 	uint8_t *copy;		/* the outputs are uncached memory */
 	size_t copy_size;
 	int errors;
+	bool broken;		/* a picture is missing: the next ones need a key frame */
 };
 
 static int ask(int fd, unsigned long what, void *arg)
@@ -248,7 +249,7 @@ bool encoder_send(struct encoder *e, int i, int64_t at, bool key)
 		.timestamp = { .tv_sec = at / 1000000, .tv_usec = at % 1000000 },
 	};
 
-	if (key)
+	if (key || e->broken)
 		set(e, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1, "key frame");
 	if (ask(e->fd, VIDIOC_QBUF, &b)) {
 		note("encoder: picture: %s", strerror(errno));
@@ -257,6 +258,7 @@ bool encoder_send(struct encoder *e, int i, int64_t at, bool key)
 	if (!e->waiting++)
 		e->since = now_ns();
 	e->busy[i] = true;
+	e->broken = false;
 	return true;
 }
 
@@ -300,6 +302,7 @@ bool encoder_collect(struct encoder *e, encoder_sink sink, void *to)
 			 * then nothing comes back any more */
 			if (!e->errors++)
 				note("encoder: a picture failed");
+			e->broken = true;
 		} else if (plane.bytesused && plane.bytesused <= e->copy_size) {
 			memcpy(e->copy, e->out[b.index], plane.bytesused);
 			good = sink(to, e->copy, plane.bytesused,

@@ -56,7 +56,8 @@ the sound becomes AAC, so this takes a few seconds for each minute.
 | `--delete-source` | Removes the recording when the MP4 is complete. |
 
 A recording that broke off because of a crash works too. One that's still being
-made is refused.
+made is refused. When the card can't be read, there is no MP4 and the recording
+stays where it is.
 
 ## Using it from another program
 

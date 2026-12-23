@@ -94,6 +94,16 @@ static int64_t place(const struct source *s, const AVPacket *p, int per_second)
 			    (AVRational){ 1, per_second });
 }
 
+/* What it means that nothing more could be read. The end of the file, also one that
+ * broke off in the middle, is good; a card that can't be read isn't: there may be
+ * more, and the recording must not be taken for finished. */
+static int read_end(const struct source *s, int r)
+{
+	if (s->in->pb && s->in->pb->error < 0 && s->in->pb->error != AVERROR_EOF)
+		return s->in->pb->error;
+	return r == AVERROR(EIO) || r == AVERROR(ENOMEM) ? r : 0;
+}
+
 /* ---- The sound ---- */
 
 static int voice_open(struct voice *v, const struct source *s)
@@ -373,10 +383,14 @@ static int make_whole(const struct source *s, const char *scratch)
 		r = part_begin(&t, s, &v, scratch, 0, NO_END,
 			       seconds > 0 ? table_room(seconds / s->period + 60, seconds + 1) : 0);
 	while (r >= 0 && p) {
-		bool end = av_read_frame(s->in, p) < 0;
+		bool end;
 
+		r = av_read_frame(s->in, p);
+		end = r < 0;
 		if (end) {
-			r = voice_encode(&v, true);
+			r = read_end(s, r);
+			if (r >= 0)
+				r = voice_encode(&v, true);
 		} else if (p->stream_index == s->picture) {
 			begun = true;
 			r = part_picture(&t, p);
@@ -455,10 +469,12 @@ static int read_group(const struct source *s, struct ahead *a)
 
 		if (!p)
 			return AVERROR(ENOMEM);
-		if (av_read_frame(s->in, p) < 0) {
+		r = av_read_frame(s->in, p);
+		if (r < 0) {
 			av_packet_free(&p);
 			a->eof = true;
-			return voice_encode(&a->voice, true);
+			r = read_end(s, r);
+			return r < 0 ? r : voice_encode(&a->voice, true);
 		}
 		key = p->flags & AV_PKT_FLAG_KEY;
 		if (p->stream_index == s->picture && (a->n || key)) {

@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -539,6 +540,43 @@ static void test_card_fails(void)
 	CHECK(finish(r.path, 0, false) == FINISH_OK && look(DIR "broken.mp4", &s) && s.worst < 5);
 }
 
+/* A card that can't be read past some point. In front of the C library's own read(). */
+static int64_t readable = INT64_MAX;
+
+ssize_t read(int fd, void *buf, size_t size)
+{
+	if (readable <= 0) {
+		errno = EIO;
+		return -1;
+	}
+	if (readable != INT64_MAX) {
+		if ((int64_t)size > readable)
+			size = (size_t)readable;
+		readable -= (int64_t)size;
+	}
+	return syscall(SYS_read, fd, buf, size);
+}
+
+/* Then there is no MP4 of a part of it, and above all the recording stays */
+static void test_unreadable(void)
+{
+	struct run r = { .path = DIR "unreadable.mkv", .seconds = 20 };
+	const int64_t limit[] = { 0, 200000 };
+	int64_t size;
+
+	record(&r);
+	size = size_of(r.path);
+	for (int i = 0; i < 2; i++) {
+		readable = size / 2;
+		CHECK(finish(r.path, limit[i], true) == FINISH_FAILED, "limit %lld", (long long)limit[i]);
+		readable = INT64_MAX;
+		CHECK(size_of(r.path) == size && size_of(DIR "unreadable.mp4") < 0 &&
+		      size_of(DIR "unreadable-part1.mp4") < 0 && size_of(DIR "unreadable.mp4.part") < 0 &&
+		      size_of(DIR "unreadable-part1.mp4.part") < 0, "limit %lld", (long long)limit[i]);
+	}
+	CHECK(finish(r.path, 0, true) == FINISH_OK && size_of(r.path) < 0);
+}
+
 static void test_nothing(void)
 {
 	struct run r = { .path = DIR "nothing.mkv", .seconds = 0 };
@@ -566,6 +604,7 @@ int main(int argc, char **argv)
 	test_killed();
 	test_full();
 	test_card_fails();
+	test_unreadable();
 	test_nothing();
 	printf("recordings: %s\n", failures ? "FAILED" : "all good");
 	return failures != 0;
