@@ -584,6 +584,8 @@ static void *writer_thread(void *arg)
 	int64_t now, until;
 	struct timespec t;
 
+	/* WRITER_LAG_NS and the queue give it all the time it needs */
+	stand_back();
 	for (;;) {
 		now = now_ns();
 		writer_step(w, now);

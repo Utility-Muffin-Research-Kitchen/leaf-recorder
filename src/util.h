@@ -13,6 +13,9 @@
  * while the unit sleeps, so a sleep leaves no hole in a recording. */
 int64_t now_ns(void);
 
+/* This thread can wait: the game's go first. Only for the thread that calls it. */
+void stand_back(void);
+
 /* One line on stderr, "leaf-recorder: ..." */
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 

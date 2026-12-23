@@ -217,6 +217,14 @@ static void context_open(struct sound *s)
 	pa_context_connect(s->context, NULL, PA_CONTEXT_NOAUTOSPAWN, NULL);
 }
 
+static void on_start(pa_mainloop_api *api, void *arg)
+{
+	(void)api;
+	(void)arg;
+	/* A piece that is picked up late does no harm, see track_start() */
+	stand_back();
+}
+
 struct sound *sound_start(struct timeline *tl, pid_t game)
 {
 	struct sound *s = calloc(1, sizeof(*s));
@@ -233,6 +241,7 @@ struct sound *sound_start(struct timeline *tl, pid_t game)
 		return NULL;
 	}
 	pa_threaded_mainloop_lock(s->loop);
+	pa_mainloop_api_once(pa_threaded_mainloop_get_api(s->loop), on_start, NULL);
 	context_open(s);
 	pa_threaded_mainloop_start(s->loop);
 	pa_threaded_mainloop_unlock(s->loop);

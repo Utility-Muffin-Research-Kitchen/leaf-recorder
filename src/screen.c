@@ -57,8 +57,11 @@ struct screen {
 	PFNEGLCREATEIMAGEKHRPROC image_new;
 	PFNEGLDESTROYIMAGEKHRPROC image_free;
 	PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_texture;
-	GLuint program, vertices;
-	GLint size, corner, extent, turned;
+	struct pass {
+		GLuint program;
+		GLint size, corner, extent, turned, first;
+	} bright, colour;
+	GLuint vertices;
 	GLuint target[PICTURES], target_texture[PICTURES];
 	EGLImageKHR target_image[PICTURES];
 	struct known known[KNOWN];
@@ -161,51 +164,64 @@ static void look_at_rate(struct screen *s, const drmModeCrtc *k)
 
 /* ---- The GPU ---- */
 
-static const char vertex_source[] =
-	"#version 300 es\n"
-	"void main() {\n"
-	"	vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
-	"	gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
-	"}\n";
-
 /*
  * NV12 as one picture of four-byte pixels: a quarter as wide, and half as high
  * again. The upper two thirds are the brightness, the rest the colours. BT.709
  * with 16 to 235, which is what a player takes for a video of this size, and
  * what the file says it is.
  *
- * A colour belongs to the left one of two pixels. The two samples lie on that
- * pixel's edges, so the GPU's own mixing makes 1:2:1 of it and its neighbours.
+ * Each four-byte pixel needs four places of the screen's picture, next to each
+ * other. The game needs the GPU too, so this has to be cheap: the places come from
+ * the vertices, and the colours are worked out in half precision. That is enough
+ * for 8 bits.
+ *
+ * first: the middle of a brightness pixel. A colour belongs to the left one of
+ * two pixels. Its two samples lie on that pixel's edges, so the GPU's own mixing
+ * makes 1:2:1 of it and its neighbours, and of the two rows it is for.
  */
-static const char fragment_source[] =
+static const char vertex_source[] =
 	"#version 300 es\n"
-	"#extension GL_OES_EGL_image_external_essl3 : require\n"
-	"precision highp float;\n"
-	"uniform samplerExternalOES picture;\n"
 	"uniform vec2 size, corner, extent;\n"
 	"uniform bool turned;\n"
+	"uniform float first;\n"
+	"out highp vec2 a, b, c, d;\n"
+	"vec2 at(vec2 p, float n) {\n"
+	"	p = corner + (p + vec2((first + n) / size.x, 0.0)) * extent;\n"
+	"	return turned ? vec2(p.y, 1.0 - p.x) : p;\n"
+	"}\n"
+	"void main() {\n"
+	"	vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
+	"	gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+	/* The middle of a four-byte pixel is two pixels from its left edge */
+	"	a = at(p, -2.0), b = at(p, -1.0), c = at(p, 0.0), d = at(p, 1.0);\n"
+	"}\n";
+
+#define FRAGMENT_START \
+	"#version 300 es\n" \
+	"#extension GL_OES_EGL_image_external_essl3 : require\n" \
+	"precision mediump float;\n" \
+	"uniform mediump samplerExternalOES picture;\n" \
+	"in highp vec2 a, b, c, d;\n" \
 	"out vec4 four;\n"
-	"vec3 at(float x, float y) {\n"
-	"	vec2 p = corner + vec2(x, y) / size * extent;\n"
-	"	return texture(picture, turned ? vec2(p.y, 1.0 - p.x) : p).rgb;\n"
+
+static const char bright_source[] =
+	FRAGMENT_START
+	"float bright(highp vec2 p) {\n"
+	"	return dot(texture(picture, p).rgb, vec3(0.18259, 0.61423, 0.06201)) + 0.062745;\n"
 	"}\n"
-	"float bright(float x, float y) {\n"
-	"	return dot(at(x, y), vec3(0.18259, 0.61423, 0.06201)) + 0.062745;\n"
-	"}\n"
-	"vec2 colour(float x, float y) {\n"
-	"	vec3 c = (at(x, y) + at(x + 1.0, y)) * 0.5;\n"
+	"void main() {\n"
+	"	four = vec4(bright(a), bright(b), bright(c), bright(d));\n"
+	"}\n";
+
+static const char colour_source[] =
+	FRAGMENT_START
+	"vec2 colour(highp vec2 p, highp vec2 q) {\n"
+	"	vec3 c = (texture(picture, p).rgb + texture(picture, q).rgb) * 0.5;\n"
 	"	return vec2(dot(c, vec3(-0.10064, -0.33857, 0.43922)),\n"
 	"		    dot(c, vec3(0.43922, -0.39894, -0.04027))) + 0.501961;\n"
 	"}\n"
 	"void main() {\n"
-	"	float x = floor(gl_FragCoord.x) * 4.0, y = gl_FragCoord.y;\n"
-	"	if (y < size.y) {\n"
-	"		four = vec4(bright(x + 0.5, y), bright(x + 1.5, y),\n"
-	"			    bright(x + 2.5, y), bright(x + 3.5, y));\n"
-	"	} else {\n"
-	"		y = floor(y - size.y) * 2.0 + 1.0;\n"
-	"		four = vec4(colour(x, y), colour(x + 2.0, y));\n"
-	"	}\n"
+	"	four = vec4(colour(a, b), colour(c, d));\n"
 	"}\n";
 
 static GLuint shader(GLenum kind, const char *source)
@@ -224,6 +240,39 @@ static GLuint shader(GLenum kind, const char *source)
 	return 0;
 }
 
+static bool pass_open(struct pass *p, const char *source)
+{
+	GLuint v = shader(GL_VERTEX_SHADER, vertex_source), f = shader(GL_FRAGMENT_SHADER, source);
+	GLint ok = 0;
+
+	if (!v || !f)
+		return false;
+	p->program = glCreateProgram();
+	glAttachShader(p->program, v);
+	glAttachShader(p->program, f);
+	glLinkProgram(p->program);
+	glGetProgramiv(p->program, GL_LINK_STATUS, &ok);
+	p->size = glGetUniformLocation(p->program, "size");
+	p->corner = glGetUniformLocation(p->program, "corner");
+	p->extent = glGetUniformLocation(p->program, "extent");
+	p->turned = glGetUniformLocation(p->program, "turned");
+	p->first = glGetUniformLocation(p->program, "first");
+	return ok;
+}
+
+static void pass_draw(const struct screen *s, const struct pass *p, const struct view *v,
+		      float first, int from, int rows)
+{
+	glUseProgram(p->program);
+	glUniform2f(p->size, (float)s->width, (float)s->height);
+	glUniform2f(p->corner, v->x, v->y);
+	glUniform2f(p->extent, v->w, v->h);
+	glUniform1i(p->turned, v->turned);
+	glUniform1f(p->first, first);
+	glViewport(0, from, s->width / 4, rows);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
 static bool gpu_open(struct screen *s)
 {
 	static const EGLint config_wanted[] = {
@@ -232,8 +281,6 @@ static bool gpu_open(struct screen *s)
 	static const EGLint plain[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
 	EGLConfig config;
 	EGLint n = 0;
-	GLuint v, f;
-	GLint ok = 0;
 
 	s->gbm = gbm_create_device(s->fd);
 	s->egl = s->gbm ? eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, s->gbm, NULL) : EGL_NO_DISPLAY;
@@ -249,21 +296,11 @@ static bool gpu_open(struct screen *s)
 	s->image_free = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
 	s->image_texture = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)
 		eglGetProcAddress("glEGLImageTargetTexture2DOES");
-	v = shader(GL_VERTEX_SHADER, vertex_source);
-	f = shader(GL_FRAGMENT_SHADER, fragment_source);
-	if (!s->image_new || !s->image_free || !s->image_texture || !v || !f)
+	if (!s->image_new || !s->image_free || !s->image_texture ||
+	    !pass_open(&s->bright, bright_source) || !pass_open(&s->colour, colour_source))
 		return false;
-	s->program = glCreateProgram();
-	glAttachShader(s->program, v);
-	glAttachShader(s->program, f);
-	glLinkProgram(s->program);
-	glGetProgramiv(s->program, GL_LINK_STATUS, &ok);
-	s->size = glGetUniformLocation(s->program, "size");
-	s->corner = glGetUniformLocation(s->program, "corner");
-	s->extent = glGetUniformLocation(s->program, "extent");
-	s->turned = glGetUniformLocation(s->program, "turned");
 	glGenVertexArrays(1, &s->vertices);
-	return ok;
+	return true;
 }
 
 static EGLImageKHR import(struct screen *s, int width, int height, uint32_t format,
@@ -402,6 +439,7 @@ static void close_handles(struct screen *s, const drmModeFB2 *fb)
 
 bool screen_draw(struct screen *s, int target)
 {
+	static const GLenum all = GL_COLOR_ATTACHMENT0;
 	drmModeCrtc *k = s->crtc ? drmModeGetCrtc(s->fd, s->crtc) : NULL;
 	drmModeFB2 *fb = k && k->buffer_id ? drmModeGetFB2(s->fd, k->buffer_id) : NULL;
 	GLuint texture = 0;
@@ -417,16 +455,13 @@ bool screen_draw(struct screen *s, int target)
 	if (texture) {
 		struct view v = view_of((int)fb->width, (int)fb->height, s->width, s->height);
 
-		glUseProgram(s->program);
 		glBindVertexArray(s->vertices);
-		glUniform2f(s->size, (float)s->width, (float)s->height);
-		glUniform2f(s->corner, v.x, v.y);
-		glUniform2f(s->extent, v.w, v.h);
-		glUniform1i(s->turned, v.turned);
-		glViewport(0, 0, s->width / 4, s->height * 3 / 2);
 		glBindFramebuffer(GL_FRAMEBUFFER, s->target[target]);
 		glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
-		glDrawArrays(GL_TRIANGLES, 0, 3);
+		/* What was in there before doesn't have to be read back */
+		glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &all);
+		pass_draw(s, &s->bright, &v, 0.5f, 0, s->height);
+		pass_draw(s, &s->colour, &v, 0, s->height, s->height / 2);
 		/* The encoder doesn't wait for the GPU, so do that here */
 		glFinish();
 	}

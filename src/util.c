@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -13,6 +14,11 @@ int64_t now_ns(void)
 
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return t.tv_sec * NS_PER_SEC + t.tv_nsec;
+}
+
+void stand_back(void)
+{
+	setpriority(PRIO_PROCESS, 0, 10);
 }
 
 static FILE *lines;	/* where say() writes, once it is set apart */
