@@ -201,6 +201,7 @@ static void test_options(void)
 {
 	struct options o;
 	char *plain[] = { "x", "--bitrate", "2.5M", "--pid", "12", "a.mkv", NULL };
+	char *bare[] = { "x", "a.mkv", NULL };
 	char *parts[] = { "x", "--finish", "--split", "--delete-source", "a.mkv", NULL };
 	char *wrong[][4] = {
 		{ "x", NULL }, { "x", "a.mp4", NULL }, { "x", "--split", "a.mkv", NULL },
@@ -219,6 +220,7 @@ static void test_options(void)
 	CHECK(options_number("1e300") == -1);
 	CHECK(options_read(&o, 6, plain) && o.what == DO_RECORD && o.bitrate == 2500000 &&
 	      o.game == 12 && !strcmp(o.path, "a.mkv"));
+	CHECK(options_read(&o, 2, bare) && o.bitrate == 3000000 && !o.game);
 	CHECK(options_read(&o, 5, parts) && o.what == DO_FINISH && o.split && o.delete_source &&
 	      o.part_limit == 10000000);
 	for (size_t i = 0; i < sizeof(wrong) / sizeof(*wrong); i++) {

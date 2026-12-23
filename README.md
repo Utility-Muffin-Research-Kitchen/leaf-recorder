@@ -12,14 +12,14 @@ without the hardware encoder's driver, the program says so and stops.
 ## Record a game
 
 ```sh
-leaf-recorder --bitrate 5M --pid 1234 /mnt/sdcard/Recordings/clip.mkv
+leaf-recorder --pid 1234 /mnt/sdcard/Recordings/clip.mkv
 ```
 
 It records until you stop it, and it finishes the file by itself.
 
 | Option | What it does |
 | --- | --- |
-| `--bitrate RATE` | Bits a second for the picture, such as `4M` or `2.5M`. From `500k` to `40M`; `5M` if you leave it out. |
+| `--bitrate RATE` | Bits a second for the picture, such as `4M` or `2.5M`. From `500k` to `40M`; `3M` if you leave it out. |
 | `--pid PROCESS` | Records the sound of this process and everything it started. Without it, you get all sound except Leaf's own. |
 
 | Signal | What it does |
@@ -53,7 +53,7 @@ the sound becomes AAC, so this takes a few seconds for each minute.
 
 | Option | What it does |
 | --- | --- |
-| `--split` | Makes parts under 10 MB: `clip-part1.mp4`, `clip-part2.mp4` and so on. One that fits in a single part is still called `clip.mp4`. |
+| `--split` | Makes parts under 10 MB: `clip-part1.mp4`, `clip-part2.mp4` and so on. One that fits in a single part is still called `clip.mp4`. At `3M`, a part holds about 25 seconds. |
 | `--delete-source` | Removes the recording when the MP4 is complete. |
 
 A recording that broke off because of a crash works too. One that's still being

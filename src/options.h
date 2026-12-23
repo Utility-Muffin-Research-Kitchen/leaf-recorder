@@ -7,7 +7,9 @@
 
 #define BITRATE_LEAST 500000
 #define BITRATE_MOST 40000000
-#define BITRATE_USUAL 5000000
+/* Chosen by eye from clips at 8, 5, 4, 3 and 2.5 Mbit/s: the difference from 8 is hard
+ * to see, and a 10 MB part holds 25 seconds */
+#define BITRATE_USUAL 3000000
 
 struct options {
 	enum { DO_RECORD, DO_FINISH, DO_HELP, DO_VERSION } what;
