@@ -44,6 +44,13 @@ void clock_stop(struct rec_clock *c, int64_t ns)
 	pthread_mutex_unlock(&c->lock);
 }
 
+void clock_awake(struct rec_clock *c, int64_t ns)
+{
+	pthread_mutex_lock(&c->lock);
+	c->awake = ns_to_samples(ns);
+	pthread_mutex_unlock(&c->lock);
+}
+
 bool clock_stretch(struct rec_clock *c, int64_t mono, struct stretch *out)
 {
 	int64_t i;
@@ -77,8 +84,10 @@ int64_t clock_before(struct rec_clock *c, int64_t mono)
 	for (; i < c->count; i++) {
 		const struct stretch *s = &c->s[i % STRETCHES];
 
-		if (mono > s->from)
-			before = s->base + ((mono < s->to ? mono : s->to) - s->from);
+		int64_t to = s->to == INT64_MAX && c->awake ? c->awake : s->to;
+
+		if (mono > s->from && to > s->from)
+			before = s->base + ((mono < to ? mono : to) - s->from);
 	}
 	pthread_mutex_unlock(&c->lock);
 	return before;

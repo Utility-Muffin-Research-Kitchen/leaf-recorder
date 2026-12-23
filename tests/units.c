@@ -146,6 +146,17 @@ static void test_clock(void)
 	}
 	CHECK(clock_length(&c) == 55 * sec);
 	CHECK(clock_before(&c, 1000 * sec) == 55 * sec);
+	/* A sleep of 100 s, which only the clock of the system went through */
+	clock_go(&c, 1000 * NS_PER_SEC);
+	clock_awake(&c, 1003 * NS_PER_SEC);
+	CHECK(clock_before(&c, 1002 * sec) == 57 * sec);
+	CHECK(clock_before(&c, 1100 * sec) == 58 * sec);
+	clock_stop(&c, 1003 * NS_PER_SEC);
+	CHECK(clock_before(&c, 1100 * sec) == 58 * sec);
+	clock_go(&c, 1100 * NS_PER_SEC);
+	CHECK(clock_before(&c, 1101 * sec) == 58 * sec);
+	clock_awake(&c, 1101 * NS_PER_SEC);
+	CHECK(clock_before(&c, 1101 * sec) == 59 * sec);
 	CHECK(clock_at(&c, 398 * sec + 10) == 54 * sec + 10);
 }
 

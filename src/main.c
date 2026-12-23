@@ -50,6 +50,7 @@ struct recorder {
 	bool stop, paused, running;	/* running: the recording's clock does */
 	bool started;
 	int64_t last;			/* when the last picture appeared */
+	int64_t awake;			/* when it last came round */
 	int64_t taken, left_out;
 };
 
@@ -71,6 +72,9 @@ static bool hold(struct recorder *r)
 	if (!r->running)
 		return true;
 	r->running = false;
+	/* Nothing happened for a while: the device slept, and that is no part of it */
+	if (now - r->awake > NS_PER_SEC)
+		now = r->awake;
 	/* A screen that is off shows nothing, but the sound goes on */
 	clock_stop(&r->clock, now - r->last > 4 * turn ? now : r->last + turn);
 	return encoder_drain(r->encoder, on_encoded, r);
@@ -99,12 +103,26 @@ static bool obey(struct recorder *r, int wait_ms)
 	return true;
 }
 
+static bool stay_awake(struct recorder *r)
+{
+	int64_t now = now_ns();
+
+	if (now - r->awake > NS_PER_SEC && !hold(r))
+		return false;
+	r->awake = now;
+	clock_awake(&r->clock, now);
+	return true;
+}
+
 static bool take_picture(struct recorder *r)
 {
 	int64_t shown = screen_wait(r->screen);
-	bool key = !r->running;
+	bool key;
 	int i;
 
+	if (!stay_awake(r))
+		return false;
+	key = !r->running;
 	if (!encoder_collect(r->encoder, on_encoded, r))
 		return false;
 	if (shown < 0 || shown <= r->last)

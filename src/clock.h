@@ -28,6 +28,7 @@ struct rec_clock {
 	pthread_mutex_t lock;
 	struct stretch s[STRETCHES];
 	int64_t count;		/* stretches so far; the newest is s[(count - 1) % STRETCHES] */
+	int64_t awake;		/* see clock_awake(); 0: nobody says */
 };
 
 static inline int64_t ns_to_samples(int64_t ns)
@@ -42,6 +43,11 @@ void clock_go(struct rec_clock *c, int64_t ns);
 
 /* It stands still from this time on: the end of the last picture's own turn */
 void clock_stop(struct rec_clock *c, int64_t ns);
+
+/* The pictures have come this far. While it runs, clock_before() stops here: the
+ * device may sleep, and then CLOCK_MONOTONIC can go on without it. Whoever wakes
+ * up first must not take that time for a part of the recording. */
+void clock_awake(struct rec_clock *c, int64_t ns);
 
 /* CLOCK_MONOTONIC samples to the recording's: -1 when it stood still then */
 int64_t clock_at(struct rec_clock *c, int64_t mono);
