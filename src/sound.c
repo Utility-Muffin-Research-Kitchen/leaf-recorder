@@ -29,7 +29,7 @@ static const struct {
 	{ "drastic", 28 },
 	{ "dsperate", 70 },
 	{ "flycast", 120 },
-	{ "mupen64plus", 155 },
+	{ "mupen64plus", 185 },
 	{ "yabasanshiro", 90 },
 };
 
