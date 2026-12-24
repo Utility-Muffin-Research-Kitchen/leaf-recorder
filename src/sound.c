@@ -13,9 +13,30 @@
 #define STREAMS_MOST 8
 #define PIECE_MS 20
 
+/* How often it asks how much of the game's sound waits: not in step with the
+ * game or the output, or it would always find the same part of the up and down */
+#define ASK_MS(n) (50 + (n) * 17 % 43)
+
+/* What PulseAudio can't say: how much sound a program keeps back itself, less the
+ * time that its picture takes to the screen. In ms, with Leaf's settings, measured
+ * by how far a beep came after its flash, or a menu's click after its cursor. The
+ * name is a part of the one that PulseAudio has; any other program gets 0. */
+static const struct {
+	const char *program;
+	int ms;
+} keeps[] = {
+	{ "RetroArch", -12 },
+	{ "drastic", 28 },
+	{ "dsperate", 70 },
+	{ "flycast", 120 },
+	{ "mupen64plus", 155 },
+	{ "yabasanshiro", 90 },
+};
+
 struct tap {
 	struct sound *s;
 	uint32_t input;		/* the game's stream, by PulseAudio's number */
+	int64_t keeps;		/* ns, see above */
 	pa_stream *stream;	/* NULL: this one is free */
 	struct track *track;
 };
@@ -25,7 +46,8 @@ struct sound {
 	pid_t game;
 	pa_threaded_mainloop *loop;
 	pa_context *context;
-	pa_time_event *retry;
+	pa_time_event *retry, *ask;
+	unsigned int asked;
 	struct tap tap[STREAMS_MOST];
 	bool said;		/* that there is no PulseAudio */
 };
@@ -102,6 +124,44 @@ static void on_tap_state(pa_stream *stream, void *arg)
 		pa_operation_unref(o);
 }
 
+static void on_waiting(pa_context *c, const pa_sink_input_info *i, int end, void *arg)
+{
+	struct tap *t = arg;
+
+	(void)c;
+	/* While it stands still, nothing goes up or down */
+	if (!end && i && t->stream && t->input == i->index && !i->corked)
+		track_behind(t->track, now_ns(), (int64_t)i->buffer_usec * 1000 + t->keeps);
+}
+
+static void on_ask(pa_mainloop_api *api, pa_time_event *e, const struct timeval *tv, void *arg)
+{
+	struct sound *s = arg;
+	pa_operation *o;
+
+	(void)api;
+	(void)tv;
+	for (struct tap *t = s->tap; t < s->tap + STREAMS_MOST; t++) {
+		if (!t->stream)
+			continue;
+		o = pa_context_get_sink_input_info(s->context, t->input, on_waiting, t);
+		if (o)
+			pa_operation_unref(o);
+	}
+	pa_context_rttime_restart(s->context, e, pa_rtclock_now() +
+				  ASK_MS(s->asked++) * PA_USEC_PER_MSEC);
+}
+
+static int64_t keeps_back(const pa_sink_input_info *i)
+{
+	const char *name = pa_proplist_gets(i->proplist, PA_PROP_APPLICATION_NAME);
+
+	for (size_t k = 0; name && k < sizeof(keeps) / sizeof(*keeps); k++)
+		if (strstr(name, keeps[k].program))
+			return keeps[k].ms * NS_PER_MS;
+	return 0;
+}
+
 static bool wanted(const struct sound *s, const pa_sink_input_info *i)
 {
 	const char *pid = pa_proplist_gets(i->proplist, PA_PROP_APPLICATION_PROCESS_ID);
@@ -138,6 +198,7 @@ static void on_input(pa_context *c, const pa_sink_input_info *i, int end, void *
 	if (!spare->track)
 		return;
 	spare->input = i->index;
+	spare->keeps = keeps_back(i);
 	spare->stream = pa_stream_new(c, "recording", &spec, NULL);
 	if (!spare->stream) {
 		track_end(spare->track);
@@ -203,18 +264,28 @@ static void on_context(pa_context *c, void *arg)
 	}
 }
 
+static void context_close(struct sound *s)
+{
+	if (s->ask)
+		pa_threaded_mainloop_get_api(s->loop)->time_free(s->ask);
+	s->ask = NULL;
+	if (!s->context)
+		return;
+	pa_context_set_state_callback(s->context, NULL, NULL);
+	pa_context_disconnect(s->context);
+	pa_context_unref(s->context);
+	s->context = NULL;
+}
+
 static void context_open(struct sound *s)
 {
-	if (s->context) {
-		pa_context_set_state_callback(s->context, NULL, NULL);
-		pa_context_disconnect(s->context);
-		pa_context_unref(s->context);
-	}
+	context_close(s);
 	s->context = pa_context_new(pa_threaded_mainloop_get_api(s->loop), "leaf-recorder");
 	if (!s->context)
 		return;
 	pa_context_set_state_callback(s->context, on_context, s);
 	pa_context_connect(s->context, NULL, PA_CONTEXT_NOAUTOSPAWN, NULL);
+	s->ask = pa_context_rttime_new(s->context, pa_rtclock_now(), on_ask, s);
 }
 
 static void on_start(pa_mainloop_api *api, void *arg)
@@ -257,11 +328,7 @@ void sound_stop(struct sound *s)
 		untap(&s->tap[i]);
 	if (s->retry)
 		pa_threaded_mainloop_get_api(s->loop)->time_free(s->retry);
-	if (s->context) {
-		pa_context_set_state_callback(s->context, NULL, NULL);
-		pa_context_disconnect(s->context);
-		pa_context_unref(s->context);
-	}
+	context_close(s);
 	pa_threaded_mainloop_unlock(s->loop);
 	pa_threaded_mainloop_stop(s->loop);
 	pa_threaded_mainloop_free(s->loop);

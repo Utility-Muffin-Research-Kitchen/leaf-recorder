@@ -109,6 +109,27 @@ static void fill_card(const char *path)
 	free(block);
 }
 
+/* The sound card's clock is not the system's, and pieces are late. Gives the sample
+ * it has come to by second t, from the one it was at. */
+static int64_t play_until(struct track *track, int64_t sent, double epoch, double t)
+{
+	const double card_rate = 48000 * 1.0002;
+
+	while ((double)(sent + 960) / card_rate - 0.5 <= t) {
+		int16_t piece[2 * 960];
+
+		for (int i = 0; i < 960; i++) {
+			double at = (double)(sent + i) / card_rate - 0.5;
+
+			piece[2 * i] = piece[2 * i + 1] = at >= 0 && beeps(at) ?
+				(int16_t)(12000 * sin(at * 2 * M_PI * 1000)) : 0;
+		}
+		track_push(track, (int64_t)((epoch + t + 0.008 * rand() / RAND_MAX) * 1e9), piece, 960);
+		sent += 960;
+	}
+	return sent;
+}
+
 /* The film runs on in a pause, as the game does in this test, so that a flash has
  * its place in time and not in the file. A new stretch must begin with a key
  * frame, so pauses end where one is. */
@@ -123,10 +144,10 @@ static void record(struct run *r)
 		.file_limit = r->file_limit, .reserve = r->reserve ? r->reserve : 1,
 		.clock = &clock,
 	};
-	const double epoch = 1000, card_rate = 48000 * 1.0002;
+	const double epoch = 1000;
 	int64_t sent = 0, next = 0, last = 0;
 	bool runs = false;
-	double step = 0;
+	double step = 0, t;
 
 	clock_init(&clock);
 	sound = timeline_new(&clock);
@@ -139,20 +160,8 @@ static void record(struct run *r)
 	}
 	track = track_new(sound);
 	srand(3);
-	for (double t = -0.5; t < r->seconds && writer_state(w) == WRITER_OK; t += 0.001) {
-		/* The sound card's clock is not the system's, and pieces are late */
-		while ((double)(sent + 960) / card_rate - 0.5 <= t) {
-			int16_t piece[2 * 960];
-
-			for (int i = 0; i < 960; i++) {
-				double at = (double)(sent + i) / card_rate - 0.5;
-
-				piece[2 * i] = piece[2 * i + 1] = at >= 0 && beeps(at) ?
-					(int16_t)(12000 * sin(at * 2 * M_PI * 1000)) : 0;
-			}
-			track_push(track, (int64_t)((epoch + t + 0.008 * rand() / RAND_MAX) * 1e9), piece, 960);
-			sent += 960;
-		}
+	for (t = -0.5; t < r->seconds && writer_state(w) == WRITER_OK; t += 0.001) {
+		sent = play_until(track, sent, epoch, t);
 		while (t >= 0 && (double)next / HZ <= t) {
 			int k = (int)(next % PICTURES);
 			double at = (double)next / HZ;
@@ -187,6 +196,8 @@ static void record(struct run *r)
 		}
 	}
 	r->ends = writer_state(w);
+	/* The last of the sound is still on its way */
+	play_until(track, sent, epoch, t + 0.1);
 	if (r->leave_open)
 		CHECK(finish(r->path, 0, true) == FINISH_BUSY);
 	if (runs)
