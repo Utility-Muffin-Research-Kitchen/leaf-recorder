@@ -41,8 +41,9 @@ struct writer_config {
  * leaves as much as the recording itself takes, for the MP4 made of it later. */
 #define RESERVE (64 * 1000 * 1000LL)
 
-/* How far the writer stays behind */
-#define WRITER_LAG_NS (350 * NS_PER_MS)
+/* How far the writer stays behind: a piece of sound has its place TRACK_EARLY_NS
+ * before it arrives and gets there TRACK_WAIT_NS after, and a bit */
+#define WRITER_LAG_NS (700 * NS_PER_MS)
 
 struct writer;
 

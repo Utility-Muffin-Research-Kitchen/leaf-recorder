@@ -21,7 +21,7 @@ struct stretch {
 	int64_t base;		/* the recording's sample at from */
 };
 
-/* The sound comes half a second behind, so the last few stretches are enough */
+/* The sound comes WRITER_LAG_NS behind, so the last few stretches are enough */
 #define STRETCHES 16
 
 struct rec_clock {

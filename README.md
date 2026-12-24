@@ -106,7 +106,12 @@ make package    # dist/leaf-recorder-<version>-<board>.zip
   `h264_v4l2m2m` doesn't hand over the H.264 headers in time for a Matroska
   file and hangs there.
 - `src/sound.c` listens to the game's own PulseAudio streams. The monitor of the
-  output would go silent with the volume.
+  output would go silent with the volume. It also keeps asking PulseAudio how
+  much of the game's sound still waits to be played, because the picture that
+  belongs to it is on the screen already. The recording puts that sound back
+  where it belongs. What an emulator holds back in buffers of its own doesn't
+  show there, so the file has a small table with a measured time for each
+  emulator in Leaf.
 - `src/timeline.c` puts sound on the same clock as the pictures and stretches it
   by the tiny amount that the two hardware clocks differ. `src/clock.c` leaves
   the pauses out.

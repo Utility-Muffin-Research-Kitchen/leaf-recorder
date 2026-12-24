@@ -11,6 +11,7 @@
 #include "options.h"
 #include "test.h"
 #include "timeline.h"
+#include "writer.h"
 
 int failures;
 
@@ -240,7 +241,14 @@ struct card {
 	double late;		/* the most a piece comes late, seconds */
 	double stall_at, stall;	/* it stands still for a while */
 	int freq;		/* a click every so many of a second */
+	double behind, more;	/* so far behind its picture it is heard; more each second */
+	double swing;		/* a reading can be this much off, both ways */
 };
+
+static double behind(const struct card *c, double t)
+{
+	return c->behind + c->more * t;
+}
 
 static double heard(const struct card *c, int64_t sample)
 {
@@ -249,10 +257,18 @@ static double heard(const struct card *c, int64_t sample)
 	return c->stall && t >= c->stall_at ? t + c->stall : t;
 }
 
+/* When the picture that belongs to a sample is on the screen */
+static double seen(const struct card *c, int64_t sample)
+{
+	double t = heard(c, sample);
+
+	return t - behind(c, t);
+}
+
 /* A click is one loud sample, at each whole 1/freq second of real time */
 static int16_t click(const struct card *c, int64_t sample)
 {
-	double a = heard(c, sample) * c->freq, b = heard(c, sample + 1) * c->freq;
+	double a = seen(c, sample) * c->freq, b = seen(c, sample + 1) * c->freq;
 
 	return floor(a) != floor(b) ? 20000 : 0;
 }
@@ -274,6 +290,9 @@ static int16_t *play(struct rec_clock *clock, const struct card *cards, int n, d
 	for (double t = 0; t < end; t += 0.01) {
 		now = (int64_t)(t * 1e9);
 		for (int i = 0; i < n; i++) {
+			if (cards[i].behind && t >= cards[i].start && !((int)(t * 100 + 0.5) % 7))
+				track_behind(track[i], now, (int64_t)(1e9 * (behind(&cards[i], t) +
+					      cards[i].swing * (2.0 * rand() / RAND_MAX - 1))));
 			while (heard(&cards[i], sent[i] + 960) <= t) {
 				double at = heard(&cards[i], sent[i] + 960) +
 					    cards[i].late * rand() / RAND_MAX;
@@ -285,12 +304,18 @@ static int16_t *play(struct rec_clock *clock, const struct card *cards, int n, d
 			}
 		}
 		timeline_run(tl, now);
-		while ((got = timeline_take(tl, clock_before(clock, ns_to_samples(now - 350 * NS_PER_MS)),
+		while ((got = timeline_take(tl, clock_before(clock, ns_to_samples(now - WRITER_LAG_NS)),
 					    out + 2 * *length, 4096)))
 			*length += got;
 	}
 	timeline_free(tl);
 	return out;
+}
+
+/* How long the recording play() gives is: it starts at second 1 */
+static bool as_long(int64_t length, double end)
+{
+	return fabs((double)length / SOUND_RATE - (end - 1 - (double)WRITER_LAG_NS / NS_PER_SEC)) < 0.05;
 }
 
 /* How far the clicks are from the whole parts of a second they belong to, at most,
@@ -319,12 +344,16 @@ static void test_timeline(void)
 		struct card card;
 		double worst;	/* ms */
 	} cases[] = {
-		{ "as it should", { 48000, 0.2, 0, 0, 0, 10 }, 0.2 },
-		{ "late pieces", { 48000, 0.2, 0.03, 0, 0, 10 }, 3 },
-		{ "a fast card", { 48000 * 1.0005, 0.2, 0.01, 0, 0, 10 }, 3 },
-		{ "a slow card", { 48000 * 0.9995, 0.2, 0.01, 0, 0, 10 }, 3 },
-		{ "starts later", { 48000, 3.3, 0.01, 0, 0, 10 }, 2 },
-		{ "stands still", { 48000, 0.2, 0.005, 6, 0.7, 10 }, 2 },
+		{ "as it should", { .rate = 48000, .start = 0.2, .freq = 10 }, 0.2 },
+		{ "late pieces", { .rate = 48000, .start = 0.2, .late = 0.03, .freq = 10 }, 3 },
+		{ "a fast card", { .rate = 48000 * 1.0005, .start = 0.2, .late = 0.01, .freq = 10 }, 3 },
+		{ "a slow card", { .rate = 48000 * 0.9995, .start = 0.2, .late = 0.01, .freq = 10 }, 3 },
+		{ "starts later", { .rate = 48000, .start = 3.3, .late = 0.01, .freq = 10 }, 2 },
+		{ "stands still", { .rate = 48000, .start = 0.2, .late = 0.005, .stall_at = 6, .stall = 0.7, .freq = 10 }, 2 },
+		{ "behind", { .rate = 48000, .start = 0.2, .late = 0.01, .freq = 10, .behind = 0.05 }, 2 },
+		{ "behind, up and down", { .rate = 48000, .start = 0.2, .late = 0.01, .freq = 10, .behind = 0.05, .swing = 0.02 }, 9 },
+		{ "further and further behind", { .rate = 48000, .start = 0.2, .late = 0.01, .freq = 10, .behind = 0.03, .more = 0.002 }, 4 },
+		{ "far behind", { .rate = 48000, .start = 0.5, .late = 0.01, .freq = 10, .behind = 0.39 }, 2 },
 	};
 	struct rec_clock clock;
 	int64_t length;
@@ -341,7 +370,7 @@ static void test_timeline(void)
 		CHECK(error <= cases[i].worst, "%s: %.2f ms", cases[i].what, error);
 		CHECK(clicks >= 250 - (int)((cases[i].card.start + cases[i].card.stall) * 10) &&
 		      clicks <= 290, "%s: %d clicks", cases[i].what, clicks);
-		CHECK(length >= 28.5 * SOUND_RATE && length <= 29 * SOUND_RATE, "%s: %lld",
+		CHECK(as_long(length, 30), "%s: %lld",
 		      cases[i].what, (long long)length);
 		free(out);
 	}
@@ -350,7 +379,7 @@ static void test_timeline(void)
 static void test_mix(void)
 {
 	/* The second one clicks between the clicks of the first */
-	struct card cards[] = { { 48000, 0.2, 0.01, 0, 0, 10 }, { 48000, 2, 0.01, 0, 0, 20 } };
+	struct card cards[] = { { .rate = 48000, .start = 0.2, .late = 0.01, .freq = 10 }, { .rate = 48000, .start = 2, .late = 0.01, .freq = 20 } };
 	struct rec_clock clock;
 	int64_t length;
 	int16_t *out;
@@ -376,7 +405,7 @@ static void test_silence(void)
 	out = play(&clock, NULL, 0, 5, &length);
 	for (int64_t i = 0; i < 2 * length; i++)
 		quiet &= !out[i];
-	CHECK(quiet && length > 3.5 * SOUND_RATE && length < 4 * SOUND_RATE, "%lld", (long long)length);
+	CHECK(quiet && as_long(length, 5), "%lld", (long long)length);
 	free(out);
 }
 

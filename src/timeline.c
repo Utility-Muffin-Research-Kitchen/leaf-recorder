@@ -17,6 +17,11 @@
 #define SPAN_NS (100 * NS_PER_MS)
 #define SPANS 40
 
+/* How far the sound is behind goes up with every piece the game makes and down
+ * with every one that is played, so it takes the average of a while */
+#define READINGS 64
+#define READINGS_NS (2 * NS_PER_SEC)
+
 #define FADE (SOUND_RATE / 200)
 
 struct piece {
@@ -30,6 +35,10 @@ struct span {
 	int64_t number, offset;
 };
 
+struct reading {
+	int64_t at, ns;
+};
+
 struct track {
 	struct track *next;
 	struct timeline *tl;
@@ -38,6 +47,8 @@ struct track {
 	int64_t got;		/* samples received */
 	int64_t laid;		/* samples received and laid down */
 	struct span span[SPANS];
+	struct reading reading[READINGS];
+	int64_t readings;	/* so far; the newest is reading[(readings - 1) % READINGS] */
 	int64_t pos;		/* the next sample's place, CLOCK_MONOTONIC in samples */
 	bool placed, ended;
 };
@@ -178,6 +189,13 @@ void track_push(struct track *t, int64_t at, const int16_t *data, int frames)
 	pthread_mutex_unlock(&t->tl->lock);
 }
 
+void track_behind(struct track *t, int64_t at, int64_t ns)
+{
+	pthread_mutex_lock(&t->tl->lock);
+	t->reading[t->readings++ % READINGS] = (struct reading){ at, ns };
+	pthread_mutex_unlock(&t->tl->lock);
+}
+
 void track_end(struct track *t)
 {
 	pthread_mutex_lock(&t->tl->lock);
@@ -209,9 +227,25 @@ static int64_t track_start(struct track *t)
 	return best;
 }
 
+/* How long before it was played a sample is laid down */
+static int64_t track_early(const struct track *t)
+{
+	int64_t n = t->readings < READINGS ? t->readings : READINGS, sum = 0, count = 0, early;
+	int64_t newest = n ? t->reading[(t->readings - 1) % READINGS].at : 0;
+
+	for (int64_t i = 0; i < n; i++) {
+		if (t->reading[i].at > newest - READINGS_NS) {
+			sum += t->reading[i].ns;
+			count++;
+		}
+	}
+	early = count ? sum / count : 0;
+	return early < 0 ? 0 : early > TRACK_EARLY_NS ? TRACK_EARLY_NS : early;
+}
+
 static void track_lay(struct track *t, struct piece *p)
 {
-	int64_t place = ns_to_samples(track_start(t) + samples_to_ns(t->laid)), off;
+	int64_t place = ns_to_samples(track_start(t) - track_early(t) + samples_to_ns(t->laid)), off;
 	const uint8_t *in = (const uint8_t *)p->data;
 	int frames = p->frames, n, pull, most;
 
